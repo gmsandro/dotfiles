@@ -59,7 +59,7 @@ vim.keymap.set('n', '<leader>rs', '<cmd>source %<CR>', { desc = 'Source current 
 
 -- Undotree (built-in since 0.12, see :h package-undotree). Loaded on first use,
 -- since lazy.nvim resets 'runtimepath' after this file runs.
-vim.keymap.set('n', '<leader>ut', function()
+vim.keymap.set('n', '<leader>uu', function()
   vim.cmd.packadd 'nvim.undotree'
   require('undotree').open()
 end, { desc = 'UndoTree' })

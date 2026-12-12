@@ -18,6 +18,13 @@ return {
       },
     },
     keys = {
+      {
+        '<leader>ut',
+        function()
+          require('custom.theme').pick()
+        end,
+        desc = 'Choose [T]heme',
+      },
       { '<leader><leader>', '<cmd>FzfLua files<cr>', desc = 'fzf files' },
       { 'grr', '<cmd>FzfLua lsp_references<cr>', desc = 'LSP References' },
       { '<leader>/', '<cmd>FzfLua live_grep<cr>', desc = 'FzF Live Grep' },

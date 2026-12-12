@@ -31,6 +31,15 @@ Choose **one** of `ghostty` and `linux/ghostty`. They share the same destination
 ./install.sh -D ghostty && ./install.sh linux/ghostty
 ```
 
+## Neovim themes
+
+Press `Space u t` in normal mode to preview Aura, Kingfisher, Nightbloom or Sandalwood with fzf-lua.
+Use the arrow keys to browse, Enter to save the selection on this machine, or Esc to cancel.
+Aura is the default until you choose a theme. The picker saves only the name in Neovim's state directory, so `:colorscheme` still works for temporary changes.
+
+`Space u b` toggles light and dark backgrounds for the three local themes. Aura is dark only.
+UndoTree moved to `Space u u`.
+
 ## Existing files and updates
 
 - **Conflicts** stop a named install before it changes anything. The picker offers to back up conflicts. Use `--backup` on the command line. Backups stay next to the original path as `.bak`, `.bak.1`, and so on. To restore one, unlink the package and move the backup back.

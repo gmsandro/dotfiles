@@ -1,373 +1,300 @@
 #!/usr/bin/env bash
-
-set -euo pipefail
-
-REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-TARGET_DIR="${HOME}"
-ACTION="link"
-CONFLICT_MODE="skip"
-DRY_RUN=0
+# Bash 3.2 allows empty selection arrays with nounset disabled.
+set -eo pipefail
+unset CDPATH
+shopt -s nullglob
+repo=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+target=${HOME:-}
+mode="link"
+backup=0
+dry_run=0
+interactive=0
+list_only=0
+requested=()
 
 usage() {
-  cat <<'EOF'
-Usage: ./install.sh [OPTIONS] <package>...
-       ./install.sh --list
+  cat <<'HELP'
+Usage: ./install.sh [options] [package ...]
 
-Zero-dependency symlink manager for this dotfiles repository.
-Works with the existing stow-style package layout on macOS and Linux.
+Run without package names to pick packages by number in a terminal.
+  -l, --list         Show packages and their status
+  -n, --dry-run      Preview without changing anything
+  -b, --backup       Move conflicts to .bak (never overwrite a backup)
+  -D, --unlink       Remove only links to the selected packages
+  -t, --target DIR   Install into DIR instead of $HOME
+  -h, --help         Show this help
 
-Options:
-  -t, --target DIR   Target directory (default: $HOME)
-  -D, --unlink       Remove symlinks for the given packages
-  -n, --dry-run      Show what would be done without making changes
-  -b, --backup       Back up conflicting files to <file>.bak before linking
-  -f, --force        Replace conflicting files/symlinks without backing up
-  -l, --list         List available packages
-  -h, --help         Show this help message
-
-Examples:
-  ./install.sh nvim tmux zsh
-  ./install.sh linux/ghostty linux/hypr
-  ./install.sh -n -b zsh
-  ./install.sh -D nvim
-EOF
+  ./install.sh nvim
+  ./install.sh -n tmux linux/ghostty
+  ./install.sh -D zsh
+HELP
 }
 
-has_top_level_dotentry() {
-  local dir="$1"
-  local entry base
-  for entry in "$dir"/.*; do
-    [[ -e "$entry" || -L "$entry" ]] || continue
-    base="$(basename -- "$entry")"
-    case "$base" in
-      .|..|.git|.DS_Store) continue ;;
-      *) return 0 ;;
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+while (( $# )); do
+  case $1 in
+    -l|--list) list_only=1 ;;
+    -n|--dry-run) dry_run=1 ;;
+    -b|--backup) backup=1 ;;
+    -D|--unlink) mode="unlink" ;;
+    -t|--target)
+      (( $# >= 2 )) || die "$1 needs a directory"
+      target=$2
+      shift ;;
+    --target=*) target=${1#*=} ;;
+    -h|--help) usage; exit 0 ;;
+    -f|--force) die "Use --backup to keep a copy of existing files." ;;
+    --) shift; requested+=("$@"); break ;;
+    -*) die "Unknown option '$1'. See --help." ;;
+    *) requested+=("$1") ;;
+  esac
+  shift
+done
+if (( list_only )) && [[ $mode == unlink || ${#requested[@]} != 0 ]]; then
+  die "Use --list on its own or with --target."
+fi
+
+# Resolve the existing part first. Even a dry run can target a new directory.
+resolve_target() {
+  local dir=$1 suffix=
+  while [[ ! -d $dir ]]; do
+    [[ ! -e $dir && ! -L $dir ]] || die "$dir is not a directory"
+    case ${dir##*/} in
+      ..) die "Use a target without '..' after a missing directory" ;;
+      ''|.) ;;
+      *) suffix="/${dir##*/}$suffix" ;;
     esac
+    dir=${dir%/*}
+    dir=${dir:-/}
   done
-  return 1
+  dir=$(cd -P -- "$dir" && pwd) || exit 1
+  printf '%s\n' "${dir%/}$suffix"
 }
 
-is_package_group() {
-  local dir="$1"
-  if has_top_level_dotentry "$dir"; then
-    return 1
-  fi
-  local sub
-  for sub in "$dir"/*; do
-    [[ -d "$sub" ]] || continue
-    if has_top_level_dotentry "$sub"; then
-      return 0
-    fi
+[[ -n $target ]] || die "Choose a non-empty target directory."
+[[ $target == /* ]] || target=$PWD/$target
+target=$(resolve_target "$target")
+[[ -n $target ]] || die "Refusing to install into /"
+[[ $target != "$repo" && $target != "$repo/"* ]] || die "Choose a target outside $repo"
+
+# Packages contain dotfiles. Skip standalone scripts and support directories.
+packages=()
+for dir in "$repo"/* "$repo"/linux/*; do
+  [[ -d $dir && ! -L $dir && $dir != "$repo/linux" ]] || continue
+  for entry in "$dir"/.[!.]*; do
+    case ${entry##*/} in .git|.DS_Store) continue ;; esac
+    packages+=("${dir#"$repo/"}")
+    break
   done
-  return 1
-}
+done
+shopt -s dotglob
 
-list_packages() {
-  local entry name sub subname
-  local found=()
+# Build the entire plan before touching the target. An existing real directory
+# is shared with the user. Recurse only into those, never through a symlink.
+paths=()
+sources=()
+steps=()
+backups=()
+conflicts=0
+blocked=0
 
-  for entry in "$REPO_DIR"/*; do
-    [[ -d "$entry" ]] || continue
-    name="$(basename -- "$entry")"
-    if is_package_group "$entry"; then
-      for sub in "$entry"/*; do
-        [[ -d "$sub" ]] || continue
-        subname="$(basename -- "$sub")"
-        found+=("${name}/${subname}")
-      done
-    else
-      found+=("$name")
-    fi
-  done
-
-  if (( ${#found[@]} > 0 )); then
-    printf '%s\n' "${found[@]}" | LC_ALL=C sort
-  fi
-}
-
-backup_path() {
-  local dest="$1"
-  local candidate="${dest}.bak"
-  if [[ ! -e "$candidate" && ! -L "$candidate" ]]; then
-    printf '%s\n' "$candidate"
-    return
-  fi
-
-  local ts
-  ts="$(date +%Y%m%d%H%M%S)"
-  candidate="${dest}.bak.${ts}"
-  local i=1
-  while [[ -e "$candidate" || -L "$candidate" ]]; do
-    candidate="${dest}.bak.${ts}.${i}"
-    i=$((i + 1))
-  done
-  printf '%s\n' "$candidate"
-}
-
-prune_empty_dirs() {
-  local dir="$1"
-  while [[ "$dir" != "$TARGET_DIR" && "$dir" != "/" && "$dir" != "." ]]; do
-    if rmdir -- "$dir" 2>/dev/null; then
-      dir="$(dirname -- "$dir")"
-    else
-      break
-    fi
-  done
-}
-
-normalize_package() {
-  local pkg="$1"
-  while [[ "$pkg" == ./* ]]; do
-    pkg="${pkg#./}"
-  done
-  while [[ "$pkg" == */ ]]; do
-    pkg="${pkg%/}"
-  done
-  printf '%s\n' "$pkg"
-}
-
-validate_package() {
-  local pkg="$1"
-
-  if [[ -z "$pkg" || "$pkg" == /* || "/$pkg/" == */.* ]]; then
-    printf 'error: invalid package name: %s\n' "$pkg" >&2
-    return 1
-  fi
-
-  local pkg_dir="${REPO_DIR}/${pkg}"
-  if [[ ! -d "$pkg_dir" ]]; then
-    printf 'error: package not found: %s (run with --list to see available packages)\n' "$pkg" >&2
-    return 1
-  fi
-
-  if is_package_group "$pkg_dir"; then
-    printf "error: '%s' is a package group, not a package (run with --list to see packages inside it)\n" "$pkg" >&2
-    return 1
-  fi
-
-  return 0
-}
-
-log_action() {
-  local verb="$1"
-  local msg="$2"
-  if (( DRY_RUN )); then
-    printf '[dry-run] %-8s %s\n' "$verb" "$msg"
+inspect() {
+  local src=$1 rel=$2 dst="$target/$2" child step bak="" i
+  if [[ ! -L $dst && $dst -ef $repo ]]; then
+    die "Refusing to install into the checkout at $dst"
+  elif [[ -L $dst && $dst -ef $src ]]; then
+    step=keep
+    linked=$((linked + 1))
+    if [[ $mode == unlink ]]; then step="unlink"; fi
+  elif [[ -d $src && ! -L $src && ! -L $dst &&
+          ( -d $dst || ( $rel == .config && ! -e $dst ) ) ]]; then
+    # Always keep ~/.config shared, even on an empty machine.
+    for child in "$src"/*; do
+      case ${child##*/} in .git|.DS_Store) continue ;; esac
+      inspect "$child" "$rel/${child##*/}"
+    done
+    return 0
+  elif [[ $mode == unlink ]]; then
+    return 0
+  elif [[ ! -e $dst && ! -L $dst ]]; then
+    step="link"
+    missing=$((missing + 1))
+  elif [[ $rel == .config || ( -d $dst && ! -L $dst ) ]]; then
+    step=blocked
+    blocked=$((blocked + 1))
   else
-    printf '%-8s %s\n' "$verb" "$msg"
-  fi
-}
-
-link_file() {
-  local src="$1"
-  local dest="$2"
-  local dest_dir
-  dest_dir="$(dirname -- "$dest")"
-
-  if [[ -L "$dest" ]]; then
-    if [[ "$(readlink -- "$dest")" == "$src" ]] || [ "$dest" -ef "$src" ]; then
-      log_action "ok" "$dest -> $src"
-      return 0
-    fi
-  elif [[ -e "$dest" ]]; then
-    if [ "$dest" -ef "$src" ]; then
-      log_action "ok" "$dest (already linked via parent directory)"
-      return 0
-    fi
+    step=backup
+    conflicts=$((conflicts + 1))
+    bak=$dst.bak
+    i=0
+    while [[ -e $bak || -L $bak ]]; do
+      i=$((i + 1))
+      bak=$dst.bak.$i
+    done
   fi
 
-  if [[ -e "$dest" || -L "$dest" ]]; then
-    case "$CONFLICT_MODE" in
-      skip)
-        log_action "conflict" "$dest already exists (use --backup or --force)" >&2
-        return 1
-        ;;
-      backup)
-        local bak
-        bak="$(backup_path "$dest")"
-        log_action "backup" "$dest -> $bak"
-        if (( ! DRY_RUN )); then
-          mv -- "$dest" "$bak"
-        fi
-        ;;
-      force)
-        if [[ -d "$dest" && ! -L "$dest" ]]; then
-          log_action "conflict" "$dest is a directory; refusing to remove with --force (use --backup)" >&2
-          return 1
-        fi
-        log_action "remove" "$dest"
-        if (( ! DRY_RUN )); then
-          rm -f -- "$dest"
-        fi
-        ;;
-    esac
-  fi
-
-  log_action "link" "$dest -> $src"
-  if (( ! DRY_RUN )); then
-    mkdir -p -- "$dest_dir"
-    ln -s -- "$src" "$dest"
-  fi
-  return 0
-}
-
-unlink_file() {
-  local src="$1"
-  local dest="$2"
-
-  if [[ -L "$dest" ]]; then
-    if [[ "$(readlink -- "$dest")" == "$src" ]] || [ "$dest" -ef "$src" ]; then
-      log_action "unlink" "$dest"
-      if (( ! DRY_RUN )); then
-        rm -- "$dest"
-        prune_empty_dirs "$(dirname -- "$dest")"
-      fi
-    else
-      log_action "skip" "$dest (symlink points elsewhere)"
+  if [[ $mode == list ]]; then return 0; fi
+  for i in "${!paths[@]}"; do
+    if [[ ${paths[i]} == "$dst" && $step != blocked && ${steps[i]} != blocked ]]; then
+      die "Two packages want $dst. Choose only one. Nothing changed."
     fi
-  elif [[ -e "$dest" ]]; then
-    if [ "$dest" -ef "$src" ]; then
-      log_action "skip" "$dest (linked via parent directory, e.g. stow)"
-    else
-      log_action "skip" "$dest (not a symlink to this repo)"
+    if [[ ${paths[i]} == "$bak" || ${backups[i]} == "$dst" ]]; then
+      die "A backup would overlap a selected package. Nothing changed."
     fi
-  fi
-}
-
-process_package() {
-  local pkg="$1"
-  local pkg_dir="${REPO_DIR}/${pkg}"
-  local src rel dest
-  local status=0
-
-  printf '==> %s\n' "$pkg"
-
-  while IFS= read -r src; do
-    [[ -n "$src" ]] || continue
-    rel="${src#"$pkg_dir/"}"
-    dest="${TARGET_DIR}/${rel}"
-
-    if [[ "$ACTION" == "link" ]]; then
-      if ! link_file "$src" "$dest"; then
-        status=1
-      fi
-    else
-      unlink_file "$src" "$dest"
-    fi
-  done < <(find "$pkg_dir" \( -type f -o -type l \) -not -name '.DS_Store' | LC_ALL=C sort)
-
-  return "$status"
-}
-
-main() {
-  local packages=()
-  local do_list=0
-
-  while (( $# > 0 )); do
-    case "$1" in
-      -t|--target)
-        if (( $# < 2 )); then
-          printf 'error: %s requires a directory argument\n' "$1" >&2
-          exit 1
-        fi
-        TARGET_DIR="$2"
-        shift 2
-        ;;
-      --target=*)
-        TARGET_DIR="${1#*=}"
-        shift
-        ;;
-      -D|--unlink)
-        ACTION="unlink"
-        shift
-        ;;
-      -n|--dry-run)
-        DRY_RUN=1
-        shift
-        ;;
-      -b|--backup)
-        if [[ "$CONFLICT_MODE" == "force" ]]; then
-          printf 'error: --backup and --force cannot be used together\n' >&2
-          exit 1
-        fi
-        CONFLICT_MODE="backup"
-        shift
-        ;;
-      -f|--force)
-        if [[ "$CONFLICT_MODE" == "backup" ]]; then
-          printf 'error: --backup and --force cannot be used together\n' >&2
-          exit 1
-        fi
-        CONFLICT_MODE="force"
-        shift
-        ;;
-      -l|--list)
-        do_list=1
-        shift
-        ;;
-      -h|--help)
-        usage
-        exit 0
-        ;;
-      --)
-        shift
-        while (( $# > 0 )); do
-          packages+=("$1")
-          shift
-        done
-        ;;
-      -*)
-        printf 'error: unknown option: %s\n' "$1" >&2
-        usage >&2
-        exit 1
-        ;;
-      *)
-        packages+=("$1")
-        shift
-        ;;
-    esac
   done
+  paths+=("$dst")
+  sources+=("$src")
+  steps+=("$step")
+  backups+=("$bak")
+}
 
-  if (( do_list )); then
-    list_packages
-    exit 0
-  fi
+inspect_package() {
+  local pkg=$1 src
+  linked=0 missing=0
+  for src in "$repo/$pkg"/.[!.]*; do
+    case ${src##*/} in .git|.DS_Store) continue ;; esac
+    inspect "$src" "${src##*/}"
+  done
+}
 
-  if (( ${#packages[@]} == 0 )); then
-    usage >&2
-    exit 1
-  fi
-
-  if [[ -d "$TARGET_DIR" ]]; then
-    TARGET_DIR="$(cd -- "$TARGET_DIR" && pwd -P)"
-  elif [[ "$ACTION" == "link" ]]; then
-    if (( ! DRY_RUN )); then
-      mkdir -p -- "$TARGET_DIR"
-      TARGET_DIR="$(cd -- "$TARGET_DIR" && pwd -P)"
-    else
-      TARGET_DIR="${TARGET_DIR%/}"
+show_packages() {
+  local mode=list i label conflicts blocked pkg
+  printf 'Target: %s\n\n' "$target"
+  for i in "${!packages[@]}"; do
+    conflicts=0 blocked=0
+    inspect_package "${packages[i]}"
+    if (( blocked )); then label=blocked
+    elif (( conflicts )); then label=conflict
+    elif (( ! linked )); then label=available
+    elif (( missing )); then label=partial
+    else label=linked
     fi
+    printf '  %2d) %-20s %s\n' "$((i + 1))" "${packages[i]}" "$label"
+  done
+  if [[ -L $target/.config ]]; then
+    for pkg in "${packages[@]}"; do
+      if [[ $target/.config -ef $repo/$pkg/.config ]]; then
+        printf '\n.config points to %s. Run this to share .config with other apps.\n' "$pkg"
+        printf '  ./install.sh -t %q -D %q && ./install.sh -t %q %q\n' "$target" "$pkg" "$target" "$pkg"
+        break
+      fi
+    done
+  fi
+}
+
+selected=()
+select_package() {
+  local name=${1#./} i
+  name=${name%/}
+  for i in "${!packages[@]}"; do
+    if [[ $name == "${packages[i]}" || ( $interactive == 1 && $name == "$((i + 1))" ) ]]; then
+      if (( interactive )) && [[ -n ${selected[i]} ]]; then
+        unset 'selected[i]'
+      else
+        selected[i]=${packages[i]}
+      fi
+      return 0
+    fi
+  done
+  if (( ! interactive )); then die "Unknown package '$1'. See --list."; fi
+  printf "Unknown choice '%s'. Use a number or package name.\n" "$1" >&2
+}
+
+if (( ! ${#requested[@]} )); then
+  show_packages
+  if (( list_only )) || [[ ! -t 0 ]]; then exit 0; fi
+  interactive=1
+  printf '\nPick packages to %s by number or name. Repeat to deselect.\n' "$mode"
+  printf 'Enter to review, q to cancel. You can also type several, e.g. 1 3.\n'
+  while IFS=$' \t,' read -r -p '> ' -a requested; do
+    (( ${#requested[@]} )) || break
+    for arg in "${requested[@]}"; do
+      [[ $arg != q ]] || exit 0
+      select_package "$arg"
+    done
+    printf 'Selected: %s\n' "${selected[*]:-none}"
+  done
+  (( ${#selected[@]} )) || exit 0
+else
+  for arg in "${requested[@]}"; do select_package "$arg"; done
+fi
+
+for pkg in "${selected[@]}"; do
+  inspect_package "$pkg"
+done
+
+changes=0
+printf '\nPlan for %s in %s\n' "${selected[*]}" "$target"
+for i in "${!steps[@]}"; do
+  dst=${paths[i]}
+  src=${sources[i]}
+  case ${steps[i]} in
+    keep) printf '  linked  %s\n' "$dst"; continue ;;
+    blocked)
+      printf '  blocked %s (move it or unlink its owning package first)\n' "$dst" >&2
+      continue ;;
+    unlink) printf '  unlink  %s\n' "$dst" ;;
+    backup|link)
+      if [[ ${steps[i]} == backup ]]; then
+        if (( ! backup && ! interactive )); then
+          printf '  conflict %s already exists\n' "$dst" >&2
+          continue
+        fi
+        printf '  backup  %s -> %s\n' "$dst" "${backups[i]}"
+      fi
+      printf '  link    %s -> %s\n' "$dst" "${src#"$repo/"}" ;;
+  esac
+  changes=$((changes + 1))
+done
+
+(( ! blocked )) || die "Check --list for existing links. Nothing changed."
+if (( conflicts && ! backup && (! interactive || dry_run) )); then
+  die "Existing files or links. Retry with --backup to keep copies. Nothing changed."
+fi
+if (( dry_run )); then printf 'Dry run. Nothing changed.\n'; exit 0; fi
+if (( ! changes )); then printf 'Nothing to do.\n'; exit 0; fi
+if (( interactive )); then
+  prompt='Apply these changes?'
+  if (( conflicts )); then prompt='Back up the conflicts and apply these changes?'; fi
+  read -r -p "$prompt [y/N] " answer || exit 0
+  case $answer in y|Y|yes|YES) ;; *) printf 'Cancelled.\n'; exit 0 ;; esac
+fi
+
+# Recheck the parents after confirmation. Never follow a folded Stow link
+# into the checkout. Let failures stop Bash or handle them explicitly.
+[[ $(resolve_target "$target") == "$target" ]] || die "Target changed: $target"
+for i in "${!steps[@]}"; do
+  step=${steps[i]}
+  [[ $step != keep ]] || continue
+  dst=${paths[i]}
+  src=${sources[i]}
+  parent=${dst%/*}
+  while [[ $parent != "$target" ]]; do
+    [[ ! -L $parent ]] || die "Directory changed: $parent"
+    parent=${parent%/*}
+  done
+  if [[ $step == unlink ]]; then
+    [[ -L $dst && $dst -ef $src ]] || die "Link changed: $dst"
+    unlink "$dst"
   else
-    printf 'error: target directory does not exist: %s\n' "$TARGET_DIR" >&2
-    exit 1
-  fi
-
-  local normalized=()
-  local pkg norm
-  for pkg in "${packages[@]}"; do
-    norm="$(normalize_package "$pkg")"
-    validate_package "$norm"
-    normalized+=("$norm")
-  done
-
-  local exit_code=0
-  for pkg in "${normalized[@]}"; do
-    if ! process_package "$pkg"; then
-      exit_code=1
+    mkdir -p "${dst%/*}"
+    if [[ $step == backup ]]; then
+      bak=${backups[i]}
+      [[ ! -e $bak && ! -L $bak ]] || die "Backup already exists: $bak"
+      [[ -L $dst || ! -d $dst ]] || die "Path changed: $dst"
+      mv "$dst" "$bak"
     fi
-  done
-
-  exit "$exit_code"
-}
-
-main "$@"
+    [[ ! -e $dst && ! -L $dst ]] || die "Path already exists: $dst"
+    if ! ln -s "$src" "$dst"; then
+      if [[ $step == backup && ! -e $dst && ! -L $dst ]]; then
+        mv "$bak" "$dst"
+      fi
+      die "Could not link $dst"
+    fi
+  fi
+done
+printf 'Done. Links changed: %d\n' "$changes"
